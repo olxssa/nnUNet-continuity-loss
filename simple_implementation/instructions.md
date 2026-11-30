@@ -10,11 +10,14 @@
 
 ```
 python train.py \
+  --device mps \
+  --amp-dtype bfloat16 \
   --spatial-dims 3 \
   --in-channels 1 \
   --num-classes 2 \
   --patch-size 64 64 64 \
   --batch-size 2 \
+  --num-workers 2 \
   --epochs 50 \
   --train-manifest data/train.csv \
   --val-manifest data/val.csv \
