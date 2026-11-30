@@ -5,6 +5,12 @@
 * Loss function: Dice + Cross-Entropy + clDice + compound loss + robust ce loss + topo loss?
 * additional: Deep supervision + loss scalers
 
+## Data in Manifest File
+e.g.: train.csv:
+
+image,mask
+/data/arrays/case_001.npy,/data/masks/case_001.nii.gz
+/data/arrays/case_002.npy,/data/masks/case_002.nii.gz
 
 ## For 3D run via
 
