@@ -6,8 +6,17 @@
 * additional: Deep supervision + loss scalers
 
 
-## Run via
+## For 3D run via
 
 ```
-python train.py --spatial-dims 3 --epochs 5 --batch-size 2 --continuity-weight 0.5
+python train.py \
+  --spatial-dims 3 \
+  --in-channels 1 \
+  --num-classes 2 \
+  --patch-size 64 64 64 \
+  --batch-size 2 \
+  --epochs 50 \
+  --train-manifest data/train.csv \
+  --val-manifest data/val.csv \
+  --save-dir checkpoints
 ```
