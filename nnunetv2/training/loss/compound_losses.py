@@ -273,6 +273,7 @@ class DC_and_clDC_and_BCE_loss(nn.Module):
     def __init__(self, soft_dice_kwargs, cl_dice_kwargs, bce_kwargs, weight_dice=1, weight_cldice=1, weight_ce=1, use_ignore_label: bool = False):
         super().__init__()
         self.weight_cldice = weight_cldice
+        self.use_ignore_label = use_ignore_label
         self.dc_and_bce_loss = DC_and_BCE_loss(bce_kwargs, soft_dice_kwargs, weight_ce, weight_dice, use_ignore_label)
         self.cldc = SoftCLDiceLoss(**cl_dice_kwargs, apply_nonlin=torch.sigmoid)
     

@@ -4,6 +4,10 @@ import csv
 import numpy as np
 import torch
 from torch.utils.data import Dataset
+if __package__:
+    from .preprocessing import instance_ids_to_classes, preprocess_image
+else:
+    from preprocessing import instance_ids_to_classes, preprocess_image
 
 try:
     import tifffile
@@ -37,21 +41,6 @@ def load_volume(path: Path) -> np.ndarray:
         # get_fdata() returns float64; cast appropriately after loading
         return np.asarray(img.get_fdata())
     raise ValueError(f"Unsupported file format: {path}")
-
-
-def normalize_image(img: np.ndarray) -> np.ndarray:
-    """Z-score normalize nonzero foreground (or full volume) to float32."""
-    img = img.astype(np.float32, copy=False)
-    fg = img[img > 0]
-    if fg.size > 0:
-        mean = float(fg.mean())
-        std = float(fg.std())
-    else:
-        mean = float(img.mean())
-        std = float(img.std())
-    if std < 1e-6:
-        return np.zeros_like(img, dtype=np.float32)
-    return (img - mean) / std
 
 
 def pad_or_crop_to_patch(
@@ -136,6 +125,10 @@ class RealContinuityDataset(Dataset):
         mode: str = "train",
         seed: int = 42,
         fg_bias: float = 0.7,
+        clip_percentiles: tuple[float, float] = (0.5, 99.5),
+        gaussian_sigma: float = 0.0,
+        contrast: str = "none",
+        boundary_width: int = 1,
     ) -> None:
         if not records:
             raise ValueError("Dataset records list is empty.")
@@ -145,6 +138,10 @@ class RealContinuityDataset(Dataset):
         self.mode = mode
         self.rng = np.random.default_rng(seed)
         self.fg_bias = fg_bias
+        self.clip_percentiles = clip_percentiles
+        self.gaussian_sigma = gaussian_sigma
+        self.contrast = contrast
+        self.boundary_width = boundary_width
 
     def __len__(self) -> int:
         return len(self.records)
@@ -155,10 +152,21 @@ class RealContinuityDataset(Dataset):
         raw_img = load_volume(img_path)
         raw_mask = load_volume(mask_path)
 
-        norm_img = normalize_image(raw_img)
+        norm_img = preprocess_image(
+            raw_img,
+            clip_percentiles=self.clip_percentiles,
+            gaussian_sigma=self.gaussian_sigma,
+            contrast=self.contrast,
+        )
+        class_mask = instance_ids_to_classes(raw_mask, boundary_width=self.boundary_width)
+        if norm_img.shape[-class_mask.ndim :] != class_mask.shape:
+            raise ValueError(
+                f"Image spatial shape {norm_img.shape[-class_mask.ndim :]} does not match "
+                f"mask shape {class_mask.shape} for {img_path} and {mask_path}."
+            )
         x_patch, y_patch = pad_or_crop_to_patch(
             norm_img,
-            raw_mask,
+            class_mask,
             patch_size=self.patch_size,
             rng=self.rng,
             mode=self.mode,
@@ -174,7 +182,7 @@ class RealContinuityDataset(Dataset):
                     f"Image channel count {x_patch.shape[0]} does not match --in-channels {self.in_channels} for {img_path}"
                 )
 
-        return torch.from_numpy(x_patch), torch.from_numpy(y_patch)
+        return torch.from_numpy(x_patch), torch.from_numpy(y_patch[None, ...])
 
 
 def load_records_from_manifest(manifest_path: Path) -> list[tuple[Path, Path]]:

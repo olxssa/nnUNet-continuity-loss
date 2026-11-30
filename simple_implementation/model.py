@@ -36,6 +36,85 @@ def _transpose_conv_op(spatial_dims: int):
     raise ValueError(f"Unsupported spatial_dims={spatial_dims}; expected 2 or 3.")
 
 
+class DynamicSnakeConv3d(nn.Module):
+    """Factorized deformable convolution sampling learned, axis-aligned snake paths."""
+
+    def __init__(self, channels: int, kernel_size: int = 3, max_offset: float = 2.0) -> None:
+        super().__init__()
+        self.kernel_size = kernel_size
+        self.max_offset = max_offset
+        self.offsets = nn.Conv3d(channels, 3 * kernel_size, kernel_size=1)
+        self.projection = nn.Conv3d(channels * 3 * kernel_size, channels, kernel_size=1, bias=False)
+        nn.init.zeros_(self.offsets.weight)
+        nn.init.zeros_(self.offsets.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        batch, _, depth, height, width = x.shape
+        spatial_shape = (depth, height, width)
+        offsets = torch.tanh(self.offsets(x)).view(batch, 3, self.kernel_size, depth, height, width)
+        offsets = offsets * self.max_offset
+
+        z, y, x_grid = torch.meshgrid(
+            torch.linspace(-1, 1, depth, device=x.device, dtype=x.dtype),
+            torch.linspace(-1, 1, height, device=x.device, dtype=x.dtype),
+            torch.linspace(-1, 1, width, device=x.device, dtype=x.dtype),
+            indexing="ij",
+        )
+        base_grid = torch.stack((x_grid, y, z), dim=-1).unsqueeze(0).expand(batch, -1, -1, -1, -1)
+        center = self.kernel_size // 2
+        sampled = []
+
+        for axis in range(3):
+            axis_positions = [
+                torch.zeros_like(offsets[:, axis, center]) for _ in range(self.kernel_size)
+            ]
+            running = axis_positions[center]
+            for index in range(center + 1, self.kernel_size):
+                running = running + offsets[:, axis, index]
+                axis_positions[index] = running
+            running = torch.zeros_like(axis_positions[center])
+            for index in range(center - 1, -1, -1):
+                running = running - offsets[:, axis, index + 1]
+                axis_positions[index] = running
+
+            coordinate = 2 - axis
+            scale = 2.0 / max(spatial_shape[axis] - 1, 1)
+            for index, deformation in enumerate(axis_positions):
+                grid = base_grid.clone()
+                displacement = (index - center + deformation) * scale
+                grid[..., coordinate] += displacement
+                sampled.append(F.grid_sample(x, grid, mode="bilinear", padding_mode="border", align_corners=True))
+
+        return self.projection(torch.cat(sampled, dim=1))
+
+
+class AxialSelfAttention(nn.Module):
+    """Apply 1D self-attention along each spatial axis, one axis at a time."""
+
+    def __init__(self, channels: int, spatial_dims: int, num_heads: int) -> None:
+        super().__init__()
+        if channels % num_heads:
+            raise ValueError(f"Attention channels ({channels}) must be divisible by heads ({num_heads}).")
+        self.spatial_dims = spatial_dims
+        self.norm = nn.LayerNorm(channels)
+        self.attention = nn.MultiheadAttention(channels, num_heads, batch_first=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for axis in range(self.spatial_dims):
+            spatial = list(range(self.spatial_dims))
+            order = [0] + [dim + 1 for dim in spatial if dim != axis] + [axis + 1, x.ndim - 1]
+            inverse_order = [order.index(dim) for dim in range(x.ndim)]
+            channel_last = x.movedim(1, -1).permute(order)
+            sequence_length = channel_last.shape[-2]
+            channels = channel_last.shape[-1]
+            sequence = channel_last.reshape(-1, sequence_length, channels)
+            normalized = self.norm(sequence)
+            attended = self.attention(normalized, normalized, normalized, need_weights=False)[0]
+            channel_last = (sequence + attended).reshape(channel_last.shape)
+            x = channel_last.permute(inverse_order).movedim(-1, 1)
+        return x
+
+
 class ConvBlock(nn.Module):
     """Two conv-norm-leakyrelu layers used across nnU-Net stages."""
 
@@ -85,16 +164,23 @@ class nnUNetContinuity(nn.Module):
         features: Sequence[int] = (32, 64, 128, 256, 320),
         deep_supervision: bool = True,
         dropout_p: float = 0.0,
+        use_snake_conv: bool = False,
+        use_self_attention: bool = False,
+        attention_heads: int = 4,
     ) -> None:
         super().__init__()
         if len(features) < 2:
             raise ValueError("`features` must contain at least 2 encoder stages.")
+        if use_snake_conv and spatial_dims != 3:
+            raise ValueError("Dynamic snake convolution is currently implemented for 3D only.")
 
         self.in_channels = in_channels
         self.num_classes = num_classes
         self.spatial_dims = spatial_dims
         self.features = list(features)
         self.deep_supervision = deep_supervision
+        self.use_snake_conv = use_snake_conv
+        self.use_self_attention = use_self_attention
 
         Pool = _pool_op(spatial_dims)
         UpConv = _transpose_conv_op(spatial_dims)
@@ -109,6 +195,13 @@ class nnUNetContinuity(nn.Module):
             if idx < len(self.features) - 1:
                 self.pools.append(Pool(kernel_size=2, stride=2))
             ch_in = ch_out
+
+        self.snake_conv = DynamicSnakeConv3d(self.features[-1]) if use_snake_conv else nn.Identity()
+        self.self_attention = (
+            AxialSelfAttention(self.features[-1], spatial_dims, attention_heads)
+            if use_self_attention
+            else nn.Identity()
+        )
 
         self.upconvs = nn.ModuleList()
         self.decoders = nn.ModuleList()
@@ -133,6 +226,8 @@ class nnUNetContinuity(nn.Module):
             if idx < len(self.pools):
                 skips.append(out)
                 out = self.pools[idx](out)
+            else:
+                out = self.self_attention(self.snake_conv(out))
 
         decoder_feats: List[torch.Tensor] = []
         for idx, (up, dec) in enumerate(zip(self.upconvs, self.decoders)):

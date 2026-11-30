@@ -1,13 +1,19 @@
 import argparse
 from pathlib import Path
+import time
 
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from dataset import RealContinuityDataset, load_records_from_manifest
-from losses import DeepSupervisionContinuityLoss
-from model import nnUNetContinuity
+if __package__:
+    from .dataset import RealContinuityDataset, load_records_from_manifest
+    from .losses import LOSS_CHOICES, build_training_loss, targets_for_deep_supervision
+    from .model import nnUNetContinuity
+else:
+    from dataset import RealContinuityDataset, load_records_from_manifest
+    from losses import LOSS_CHOICES, build_training_loss, targets_for_deep_supervision
+    from model import nnUNetContinuity
 
 
 @torch.no_grad()
@@ -26,15 +32,13 @@ def evaluate_dice(
 
     for x, y in loader:
         x = x.to(device)
-        y = y.to(device)
+        y = y.to(device)[:, 0]
         with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
             logits = model(x)
         preds = logits.float().argmax(dim=1)
 
-        # Foreground class 1 Dice
-        fg_c = 1 if num_classes > 1 else 0
-        p_fg = (preds == fg_c).float()
-        y_fg = (y == fg_c).float()
+        p_fg = (preds > 0).float()
+        y_fg = (y > 0).float()
         inter_sum += (p_fg * y_fg).sum().item()
         union_sum += (p_fg.sum() + y_fg.sum()).item()
 
@@ -65,17 +69,27 @@ def parse_args() -> argparse.Namespace:
         required=True,
         help="Path to CSV/JSON/JSONL manifest with image and mask paths for validation.",
     )
-    parser.add_argument("--spatial-dims", type=int, default=3, choices=[2, 3])
+    parser.add_argument("--spatial-dims", type=int, default=3, choices=[3])
     parser.add_argument("--in-channels", type=int, default=1)
-    parser.add_argument("--num-classes", type=int, default=2)
+    parser.add_argument("--num-classes", type=int, default=3, help="Must be 3: background, AIS interior, contact boundary.")
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--continuity-weight", type=float, default=0.5)
+    parser.add_argument("--loss", choices=LOSS_CHOICES, default="DC_and_clDC_and_CE_loss")
+    parser.add_argument("--topology-weight", type=float, default=1.0)
     parser.add_argument("--fg-bias", type=float, default=0.7)
     parser.add_argument("--patch-size", type=int, nargs="+", default=None)
+    parser.add_argument("--snake-conv", action="store_true", help="Enable dynamic snake convolution at the bottleneck (3D only).")
+    parser.add_argument("--self-attention", action="store_true", help="Enable 1D axial self-attention at the bottleneck.")
+    parser.add_argument("--attention-heads", type=int, default=4)
+    parser.add_argument("--clip-percentiles", type=float, nargs=2, default=(0.5, 99.5), metavar=("LOW", "HIGH"))
+    parser.add_argument("--gaussian-sigma", type=float, default=0.0, help="Optional preprocessing Gaussian sigma in voxels.")
+    parser.add_argument("--contrast", choices=["none", "clahe"], default="none")
+    parser.add_argument("--boundary-width", type=int, default=1, help="Contact boundary thickness in voxels.")
     parser.add_argument("--save-dir", type=Path, default=Path("checkpoints"))
+    parser.add_argument("--resume", type=Path, default=None, help="Resume from a checkpoint created by this script.")
+    parser.add_argument("--pause-file", type=Path, default=None, help="Wait at epoch boundaries while this file exists.")
     parser.add_argument(
         "--device",
         type=str,
@@ -93,6 +107,12 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.num_classes != 3:
+        raise ValueError("--num-classes must be 3 for background, AIS interior, and contact boundary.")
+    if args.attention_heads < 1:
+        raise ValueError("--attention-heads must be positive.")
+    if args.boundary_width < 1:
+        raise ValueError("--boundary-width must be at least 1.")
     device = resolve_device(args.device)
 
     if device.type == "mps":
@@ -100,7 +120,7 @@ def main() -> None:
         torch.mps.empty_cache()
 
     if args.patch_size is None:
-        patch_size = (64, 64, 64) if args.spatial_dims == 3 else (128, 128)
+        patch_size = (64, 64, 64)
     else:
         patch_size = tuple(args.patch_size)
         if len(patch_size) != args.spatial_dims:
@@ -109,6 +129,12 @@ def main() -> None:
     train_records = load_records_from_manifest(args.train_manifest)
     val_records = load_records_from_manifest(args.val_manifest)
 
+    preprocessing = {
+        "clip_percentiles": tuple(args.clip_percentiles),
+        "gaussian_sigma": args.gaussian_sigma,
+        "contrast": args.contrast,
+        "boundary_width": args.boundary_width,
+    }
     train_ds = RealContinuityDataset(
         records=train_records,
         patch_size=patch_size,
@@ -116,6 +142,7 @@ def main() -> None:
         mode="train",
         seed=10,
         fg_bias=args.fg_bias,
+        **preprocessing,
     )
     val_ds = RealContinuityDataset(
         records=val_records,
@@ -124,6 +151,7 @@ def main() -> None:
         mode="val",
         seed=20,
         fg_bias=args.fg_bias,
+        **preprocessing,
     )
 
     persistent = args.num_workers > 0
@@ -142,19 +170,23 @@ def main() -> None:
         persistent_workers=persistent,
     )
 
-    features = (32, 64, 128, 256) if args.spatial_dims == 3 else (32, 64, 128, 256, 320)
+    features = (32, 64, 128, 256)
     model = nnUNetContinuity(
         in_channels=args.in_channels,
         num_classes=args.num_classes,
         spatial_dims=args.spatial_dims,
         features=features,
         deep_supervision=True,
+        use_snake_conv=args.snake_conv,
+        use_self_attention=args.self_attention,
+        attention_heads=args.attention_heads,
     ).to(device)
 
-    criterion = DeepSupervisionContinuityLoss(
+    criterion = build_training_loss(
+        loss_name=args.loss,
         num_classes=args.num_classes,
-        spatial_dims=args.spatial_dims,
-        continuity_weight=args.continuity_weight,
+        topology_weight=args.topology_weight,
+        deep_supervision_stages=len(features) - 1,
     )
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
 
@@ -165,10 +197,22 @@ def main() -> None:
 
     args.save_dir.mkdir(parents=True, exist_ok=True)
     best_dice = -1.0
+    start_epoch = 1
+    if args.resume is not None:
+        checkpoint = torch.load(args.resume, map_location=device, weights_only=True)
+        model.load_state_dict(checkpoint["model_state"])
+        optimizer.load_state_dict(checkpoint["optimizer_state"])
+        if scaler.is_enabled() and checkpoint.get("scaler_state") is not None:
+            scaler.load_state_dict(checkpoint["scaler_state"])
+        start_epoch = int(checkpoint["epoch"]) + 1
+        best_dice = float(checkpoint["best_dice"])
 
-    print(f"Using device: {device} | AMP: {use_amp} ({args.amp_dtype}) | Patch: {patch_size}")
+    print(
+        f"Using device: {device} | AMP: {use_amp} ({args.amp_dtype}) | "
+        f"Patch: {patch_size} | Loss: {args.loss}"
+    )
 
-    for epoch in range(1, args.epochs + 1):
+    for epoch in range(start_epoch, args.epochs + 1):
         model.train()
         running_loss = 0.0
 
@@ -178,8 +222,12 @@ def main() -> None:
 
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                preds = model(x)
-                loss = criterion(preds, y)
+                output = model(x)
+                stage_logits = output[1] if isinstance(output, tuple) else [output]
+                stage_targets = targets_for_deep_supervision(
+                    y, stage_logits, args.num_classes, args.loss
+                )
+                loss = criterion(stage_logits, stage_targets)
 
             if scaler.is_enabled():
                 scaler.scale(loss).backward()
@@ -210,16 +258,31 @@ def main() -> None:
 
         if val_dice > best_dice:
             best_dice = val_dice
-            torch.save(
-                {
-                    "epoch": epoch,
-                    "model_state": model.state_dict(),
-                    "optimizer_state": optimizer.state_dict(),
-                    "val_dice": val_dice,
-                    "args": vars(args),
-                },
-                args.save_dir / "best_model.pt",
-            )
+            best_checkpoint = True
+        else:
+            best_checkpoint = False
+
+        checkpoint = {
+            "epoch": epoch,
+            "model_state": model.state_dict(),
+            "optimizer_state": optimizer.state_dict(),
+            "scaler_state": scaler.state_dict() if scaler.is_enabled() else None,
+            "val_dice": val_dice,
+            "best_dice": best_dice,
+            "args": {
+                key: str(value) if isinstance(value, Path) else value
+                for key, value in vars(args).items()
+            },
+        }
+        torch.save(checkpoint, args.save_dir / "latest_model.pt")
+        if best_checkpoint:
+            torch.save(checkpoint, args.save_dir / "best_model.pt")
+
+        if args.pause_file is not None and args.pause_file.exists() and epoch < args.epochs:
+            print(f"Paused after epoch {epoch}; remove {args.pause_file} to continue.")
+            while args.pause_file.exists():
+                time.sleep(1)
+            print("Pause file removed; resuming training.")
 
 
 if __name__ == "__main__":

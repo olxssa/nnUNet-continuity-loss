@@ -2,6 +2,96 @@ from typing import List, Optional, Sequence
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from nnunetv2.training.loss.compound_losses import (
+    DC_and_BCE_and_topo_loss,
+    DC_and_BCE_loss,
+    DC_and_CE_and_topo_loss,
+    DC_and_CE_loss,
+    DC_and_clDC_and_BCE_loss,
+    DC_and_clDC_and_CE_loss,
+)
+from nnunetv2.training.loss.deep_supervision import DeepSupervisionWrapper
+
+
+LOSS_CHOICES = (
+    "DC_and_CE_loss",
+    "DC_and_BCE_loss",
+    "DC_and_clDC_and_CE_loss",
+    "DC_and_clDC_and_BCE_loss",
+    "DC_and_BCE_and_topo_loss",
+    "DC_and_CE_and_topo_loss",
+)
+
+
+def build_training_loss(
+    loss_name: str,
+    num_classes: int,
+    topology_weight: float = 1.0,
+    deep_supervision_stages: int = 4,
+) -> nn.Module:
+    """Build the selected nnUNet-continuity-loss objective and deep-supervision wrapper."""
+    if loss_name not in LOSS_CHOICES:
+        raise ValueError(f"Unknown loss {loss_name!r}; choose from {', '.join(LOSS_CHOICES)}.")
+    if num_classes < 2:
+        raise ValueError("num_classes must be at least 2.")
+    if deep_supervision_stages < 1:
+        raise ValueError("deep_supervision_stages must be positive.")
+    if topology_weight < 0:
+        raise ValueError("topology_weight must be non-negative.")
+
+    soft_dice_kwargs = {"batch_dice": False, "smooth": 1e-5, "do_bg": False, "ddp": False}
+    cl_dice_kwargs = {"batch_dice": False, "simplify_diff": False, "do_bg": False, "ddp": False}
+
+    if loss_name == "DC_and_CE_loss":
+        base_loss = DC_and_CE_loss(soft_dice_kwargs, {}, ignore_label=None)
+    elif loss_name == "DC_and_BCE_loss":
+        base_loss = DC_and_BCE_loss({}, {**soft_dice_kwargs, "do_bg": True}, use_ignore_label=False)
+    elif loss_name == "DC_and_clDC_and_CE_loss":
+        base_loss = DC_and_clDC_and_CE_loss(
+            soft_dice_kwargs, cl_dice_kwargs, {}, weight_ce=2 / 3, weight_dice=2 / 3, weight_cldice=2
+        )
+    elif loss_name == "DC_and_clDC_and_BCE_loss":
+        base_loss = DC_and_clDC_and_BCE_loss(
+            {**soft_dice_kwargs, "do_bg": True},
+            cl_dice_kwargs,
+            {},
+            weight_ce=2 / 3,
+            weight_dice=2 / 3,
+            weight_cldice=2,
+        )
+    elif loss_name == "DC_and_BCE_and_topo_loss":
+        base_loss = DC_and_BCE_and_topo_loss(
+            {}, {**soft_dice_kwargs, "do_bg": True}, weight_topo=topology_weight
+        )
+    else:
+        base_loss = DC_and_CE_and_topo_loss(
+            soft_dice_kwargs, {}, weight_topo=topology_weight
+        )
+
+    weights = [1 / (2**stage) for stage in range(deep_supervision_stages)]
+    weight_sum = sum(weights)
+    return DeepSupervisionWrapper(base_loss, [weight / weight_sum for weight in weights])
+
+
+def targets_for_deep_supervision(
+    target: torch.Tensor,
+    outputs: Sequence[torch.Tensor],
+    num_classes: int,
+    loss_name: str,
+) -> list[torch.Tensor]:
+    """Resize labels to each output and one-hot encode them for BCE objectives."""
+    if target.ndim != outputs[0].ndim or target.shape[1] != 1:
+        raise ValueError(f"Expected target shape (B, 1, *spatial), got {tuple(target.shape)}")
+
+    target_pyramid = []
+    for output in outputs:
+        stage_target = target
+        if stage_target.shape[2:] != output.shape[2:]:
+            stage_target = F.interpolate(stage_target.float(), size=output.shape[2:], mode="nearest").long()
+        if loss_name in {"DC_and_BCE_loss", "DC_and_clDC_and_BCE_loss", "DC_and_BCE_and_topo_loss"}:
+            stage_target = F.one_hot(stage_target[:, 0].long(), num_classes=num_classes).movedim(-1, 1).float()
+        target_pyramid.append(stage_target)
+    return target_pyramid
 
 
 def _max_pool(x: torch.Tensor, spatial_dims: int, kernel_size: int = 3) -> torch.Tensor:
