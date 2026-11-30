@@ -24,6 +24,12 @@ def load_volume(path: Path) -> np.ndarray:
             raise ImportError("Install `tifffile` to load TIFF files: pip install tifffile")
         arr = tifffile.imread(str(path))
         return np.asarray(arr)
+    if name.endswith(".npy"):
+        return np.load(str(path), allow_pickle=False)
+    if name.endswith(".npz"):
+        with np.load(str(path), allow_pickle=False) as data:
+            # Uses the first array key; adjust if your archive uses a named key like "arr_0" or "image"
+            return data[data.files[0]]
     if name.endswith((".nii", ".nii.gz")):
         if nib is None:
             raise ImportError("Install `nibabel` to load NIfTI files: pip install nibabel")
