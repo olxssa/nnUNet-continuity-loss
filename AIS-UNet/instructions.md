@@ -55,6 +55,8 @@ python -m simple_implementation.train \
 
 Choose any supported loss with `--loss`: `DC_and_CE_loss`, `DC_and_BCE_loss`, `DC_and_clDC_and_CE_loss`, `DC_and_clDC_and_BCE_loss`, `DC_and_BCE_and_topo_loss`, or `DC_and_CE_and_topo_loss`. For example, try the simpler `DC_and_CE_loss` baseline before adding clDice or topology terms. The model requires exactly three classes because the preprocessing target encodes background, interior, and contact boundary.
 
+On Apple Silicon, use `--device mps` or the default `--device auto`. MPS training runs in float32 because mixed precision is disabled for MPS. The `--snake-conv` and `--self-attention` options can use MPS fallback for operations that the MPS backend does not implement. Persistent-homology topology losses are not supported for MPS training; use a Dice/CE or Dice/clDice/CE objective instead.
+
 Enable the optional modules with `--snake-conv` and/or `--self-attention`; use `--attention-heads` to change the attention head count. Optional preprocessing examples:
 
 ```bash

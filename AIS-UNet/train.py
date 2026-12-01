@@ -1,4 +1,5 @@
 import argparse
+import os
 from pathlib import Path
 import time
 
@@ -52,6 +53,9 @@ def resolve_device(device_arg: str) -> torch.device:
         if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
             return torch.device("mps")
         return torch.device("cpu")
+    if device_arg == "mps":
+        if not hasattr(torch.backends, "mps") or not torch.backends.mps.is_available():
+            raise RuntimeError("MPS was requested, but it is not available in this PyTorch build or on this device.")
     return torch.device(device_arg)
 
 
@@ -116,8 +120,13 @@ def main() -> None:
     device = resolve_device(args.device)
 
     if device.type == "mps":
-        # Avoid silent MPS fallback errors on unsupported ops when testing
+        os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
         torch.mps.empty_cache()
+        if "topo" in args.loss:
+            raise ValueError(
+                "Topology losses are not supported for MPS training in this implementation; "
+                "use a Dice/CE or Dice/clDice/CE objective with --device mps."
+            )
 
     if args.patch_size is None:
         patch_size = (64, 64, 64)
@@ -190,7 +199,8 @@ def main() -> None:
     )
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
 
-    use_amp = (device.type in {"cuda", "mps"}) and (args.amp_dtype != "none")
+    # PyTorch MPS autocast is unsupported for nnU-Net-style training; keep MPS on float32.
+    use_amp = (device.type == "cuda") and (args.amp_dtype != "none")
     amp_dtype = torch.bfloat16 if args.amp_dtype == "bfloat16" else torch.float16
     # GradScaler is only used with CUDA float16; MPS does not require it
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
