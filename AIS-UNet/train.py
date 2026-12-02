@@ -6,6 +6,8 @@ import time
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
+from scipy import ndimage
+from skimage.morphology import skeletonize
 
 if __package__:
     from .dataset import RealContinuityDataset, load_records_from_manifest
@@ -18,7 +20,7 @@ else:
 
 
 @torch.no_grad()
-def evaluate_dice(
+def evaluate_metrics(
     model: nn.Module,
     loader: DataLoader,
     device: torch.device,
@@ -26,10 +28,14 @@ def evaluate_dice(
     amp_dtype: torch.dtype,
     use_amp: bool,
     smooth: float = 1e-5,
-) -> float:
+) -> dict[str, float]:
     model.eval()
-    inter_sum = 0.0
-    union_sum = 0.0
+    tp = fp = tn = fn = 0
+    skel_pred_gt = skel_gt_pred = 0
+    skel_pred_size = skel_gt_size = 0
+    pred_component_count = 0
+    pred_component_largest = 0
+    pred_foreground_size = 0
 
     for x, y in loader:
         x = x.to(device)
@@ -40,10 +46,54 @@ def evaluate_dice(
 
         p_fg = (preds > 0).float()
         y_fg = (y > 0).float()
-        inter_sum += (p_fg * y_fg).sum().item()
-        union_sum += (p_fg.sum() + y_fg.sum()).item()
+        inter_sum = (p_fg * y_fg).sum().item()
+        tp += int(inter_sum)
+        fp += int((p_fg * (1.0 - y_fg)).sum().item())
+        fn += int(((1.0 - p_fg) * y_fg).sum().item())
+        tn += int(((1.0 - p_fg) * (1.0 - y_fg)).sum().item())
 
-    return (2.0 * inter_sum + smooth) / (union_sum + smooth)
+        for pred, target in zip(preds.detach().cpu().numpy() > 0, y.detach().cpu().numpy() > 0):
+            pred_skeleton = skeletonize(pred)
+            target_skeleton = skeletonize(target)
+            skel_pred_gt += int(pred_skeleton[target].sum())
+            skel_gt_pred += int(target_skeleton[pred].sum())
+            skel_pred_size += int(pred_skeleton.sum())
+            skel_gt_size += int(target_skeleton.sum())
+
+            labels, component_count = ndimage.label(pred)
+            pred_component_count += int(component_count)
+            pred_foreground_size += int(pred.sum())
+            if component_count:
+                component_sizes = (
+                    int((labels == component_id).sum())
+                    for component_id in range(1, component_count + 1)
+                )
+                pred_component_largest += max(component_sizes)
+
+    dice = (2.0 * tp + smooth) / (2.0 * tp + fp + fn + smooth)
+    sensitivity = (tp + smooth) / (tp + fn + smooth)
+    specificity = (tn + smooth) / (tn + fp + smooth)
+    precision = (tp + smooth) / (tp + fp + smooth)
+    recall = sensitivity
+    skeleton_precision = (skel_pred_gt + smooth) / (skel_pred_size + smooth)
+    skeleton_sensitivity = (skel_gt_pred + smooth) / (skel_gt_size + smooth)
+    cldice = (2.0 * skeleton_precision * skeleton_sensitivity + smooth) / (
+        skeleton_precision + skeleton_sensitivity + smooth
+    )
+    largest_component_ratio = (
+        pred_component_largest + smooth
+    ) / (pred_foreground_size + smooth)
+
+    return {
+        "dice": dice,
+        "sensitivity": sensitivity,
+        "specificity": specificity,
+        "precision": precision,
+        "recall": recall,
+        "cldice": cldice,
+        "largest_component_ratio": largest_component_ratio,
+        "predicted_component_count": float(pred_component_count),
+    }
 
 
 def resolve_device(device_arg: str) -> torch.device:
@@ -97,8 +147,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--device",
         type=str,
-        default="auto",
+        default="mps",
         choices=["auto", "mps", "cuda", "cpu"],
+        help="Execution device; default is MPS for an Apple Silicon MacBook.",
     )
     parser.add_argument(
         "--amp-dtype",
@@ -253,7 +304,7 @@ def main() -> None:
             torch.mps.synchronize()
 
         avg_loss = running_loss / max(len(train_loader), 1)
-        val_dice = evaluate_dice(
+        val_metrics = evaluate_metrics(
             model,
             val_loader,
             device,
@@ -261,9 +312,17 @@ def main() -> None:
             amp_dtype=amp_dtype,
             use_amp=use_amp,
         )
+        val_dice = val_metrics["dice"]
         print(
             f"Epoch {epoch:02d}/{args.epochs:02d} | "
-            f"Train Loss: {avg_loss:.4f} | Val FG Dice: {val_dice:.4f}"
+            f"Train Loss: {avg_loss:.4f} | Val FG Dice: {val_dice:.4f} | "
+            f"Sens: {val_metrics['sensitivity']:.4f} | "
+            f"Spec: {val_metrics['specificity']:.4f} | "
+            f"Precision: {val_metrics['precision']:.4f} | "
+            f"Recall: {val_metrics['recall']:.4f} | "
+            f"clDice: {val_metrics['cldice']:.4f} | "
+            f"LCC Ratio: {val_metrics['largest_component_ratio']:.4f} | "
+            f"Pred Components: {val_metrics['predicted_component_count']:.1f}"
         )
 
         if val_dice > best_dice:
@@ -278,6 +337,7 @@ def main() -> None:
             "optimizer_state": optimizer.state_dict(),
             "scaler_state": scaler.state_dict() if scaler.is_enabled() else None,
             "val_dice": val_dice,
+            "val_metrics": val_metrics,
             "best_dice": best_dice,
             "args": {
                 key: str(value) if isinstance(value, Path) else value
