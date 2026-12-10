@@ -5,7 +5,7 @@ import xarray as xr
 import tifffile
 
 #%%
-mikro = connect(Mikro, identifier="olyssa").enter()
+mikro = connect(Mikro, identifier="olyssa", reauth=True).enter()
 img = mikro.get_array_dataset(1)
 mask = mikro.get_array_dataset(670)
 

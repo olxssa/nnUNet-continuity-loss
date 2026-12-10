@@ -114,3 +114,5 @@ ENV/
 *.model
 
 !documentation/assets/scribble_example.png
+
+/cochlea/data/
