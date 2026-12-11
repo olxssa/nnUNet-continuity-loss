@@ -1,11 +1,18 @@
 import argparse
 import csv
+import random
 from pathlib import Path
 
 import numpy as np
 import tifffile
 from arkitekt import connect
 from mikro import Mikro
+from mikro.api.schema import (
+    AnnotationKind,
+    ArrayDatasetFilter,
+    DerivedPick,
+    SegmentationKind,
+)
 
 
 def load_pairs(pairs_csv: Path) -> list[tuple[int, int, str]]:
@@ -62,6 +69,68 @@ def load_pairs(pairs_csv: Path) -> list[tuple[int, int, str]]:
     return pairs
 
 
+def discover_pairs(
+    mikro: Mikro,
+    folder_id: str,
+    val_fraction: float,
+    seed: int,
+) -> list[tuple[int, int, str]]:
+    if not 0 < val_fraction < 1:
+        raise ValueError("--val-fraction must be strictly between 0 and 1.")
+
+    pair_objects = mikro.derived_pairs(
+        sources=ArrayDatasetFilter(not_derived=True, folder=folder_id),
+        steps=[
+            ArrayDatasetFilter(
+                segmentation=SegmentationKind.INSTANCE,
+                labelled_by=AnnotationKind.PATH,
+            )
+        ],
+        pick=DerivedPick.ONLY,
+    )
+
+    pairs = []
+    seen_pairs = set()
+    for pair in pair_objects:
+        source = pair.source
+        if source is None:
+            raise ValueError("Discovered pair has no source dataset.")
+        image_id = int(source.id)
+        mask_id = int(pair.derived.id)
+        pair_ids = (image_id, mask_id)
+        if pair_ids in seen_pairs:
+            raise ValueError(
+                f"Duplicate discovered image/mask pair: {image_id}/{mask_id}."
+            )
+        seen_pairs.add(pair_ids)
+        pairs.append((image_id, mask_id))
+
+    if len(pairs) < 2:
+        raise ValueError(
+            "Automatic discovery requires at least two image/mask pairs "
+            "so train and val splits are both non-empty."
+        )
+
+    pairs.sort(key=lambda pair: pair)
+    rng = random.Random(seed)
+    rng.shuffle(pairs)
+    val_count = max(1, round(len(pairs) * val_fraction))
+    val_count = min(val_count, len(pairs) - 1)
+    val_pairs = set(pairs[:val_count])
+
+    return [
+        (image_id, mask_id, "val" if (image_id, mask_id) in val_pairs else "train")
+        for image_id, mask_id in pairs
+    ]
+
+
+def write_pairs_csv(path: Path, pairs: list[tuple[int, int, str]]) -> None:
+    with path.open("w", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow(("image_id", "mask_id", "split"))
+        writer.writerows(pairs)
+
+
 def array_from_dataset(dataset) -> np.ndarray:
     data = dataset.xarray_data
     if hasattr(data, "compute"):
@@ -102,13 +171,38 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Download Arkitekt image/mask pairs and write AIS-UNet manifests."
     )
-    parser.add_argument(
+    pair_source = parser.add_mutually_exclusive_group()
+    pair_source.add_argument(
         "--pairs-csv",
         type=Path,
-        required=True,
         help="CSV with image_id,mask_id,split columns; split must be train or val.",
     )
-    parser.add_argument("--output-dir", type=Path, default=Path("/data"))
+    pair_source.add_argument(
+        "--folder-id",
+        help=(
+            "Arkitekt source folder ID. When no --pairs-csv is given, derived "
+            "instance-mask pairs are discovered automatically."
+        ),
+        default=None,
+    )
+    parser.add_argument(
+        "--val-fraction",
+        type=float,
+        default=0.2,
+        help="Fraction of automatically discovered pairs assigned to val (default: 0.2).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for deterministic automatic train/val assignment.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("data"),
+        help="Output directory (default: data).",
+    )
     parser.add_argument("--identifier", default="olyssa", help="Arkitekt connection identifier.")
     parser.add_argument(
         "--overwrite",
@@ -120,7 +214,23 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    pairs = load_pairs(args.pairs_csv)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.pairs_csv is not None:
+        pairs = load_pairs(args.pairs_csv)
+    else:
+        folder_id = args.folder_id or "2"
+        mikro = connect(Mikro, identifier=args.identifier, reauth=True).enter()
+        pairs = discover_pairs(
+            mikro,
+            folder_id=folder_id,
+            val_fraction=args.val_fraction,
+            seed=args.seed,
+        )
+        pairs_csv = args.output_dir / "arkitekt_pairs.csv"
+        write_pairs_csv(pairs_csv, pairs)
+        print(f"Wrote discovered pair assignments to {pairs_csv}")
+
     image_dir = args.output_dir / "images"
     mask_dir = args.output_dir / "instances"
     output_paths = [
@@ -139,26 +249,53 @@ def main() -> None:
 
     image_dir.mkdir(parents=True, exist_ok=True)
     mask_dir.mkdir(parents=True, exist_ok=True)
-    mikro = connect(Mikro, identifier=args.identifier).enter()
+    if "mikro" not in locals():
+        mikro = connect(Mikro, identifier=args.identifier, reauth=True).enter()
 
     manifest_rows: dict[str, list[tuple[str, str]]] = {"train": [], "val": []}
+    downloaded_pairs = 0
     for image_id, mask_id, split in pairs:
         print(f"Downloading image {image_id} and mask {mask_id} ({split})...")
-        image_dataset = mikro.get_array_dataset(image_id)
-        mask_dataset = mikro.get_array_dataset(mask_id)
-        image = array_from_dataset(image_dataset)
-        mask = validate_pair(
-            image,
-            array_from_dataset(mask_dataset),
-            image_id,
-            mask_id,
-        )
+        try:
+            image_dataset = mikro.get_array_dataset(image_id)
+            mask_dataset = mikro.get_array_dataset(mask_id)
+        except Exception as exc:
+            print(
+                f"Skipping unavailable pair {image_id}/{mask_id}: {exc}"
+            )
+            continue
+        try:
+            image = array_from_dataset(image_dataset)
+            mask = validate_pair(
+                image,
+                array_from_dataset(mask_dataset),
+                image_id,
+                mask_id,
+            )
+        except Exception as exc:
+            print(
+                f"Skipping invalid pair {image_id}/{mask_id}: {exc}"
+            )
+            continue
 
         image_relative = Path("images") / f"image_{image_id}.tif"
         mask_relative = Path("instances") / f"mask_{mask_id}.tif"
         tifffile.imwrite(args.output_dir / image_relative, image)
         tifffile.imwrite(args.output_dir / mask_relative, mask)
         manifest_rows[split].append((image_relative.as_posix(), mask_relative.as_posix()))
+        downloaded_pairs += 1
+
+    downloaded_splits = {split for split, rows in manifest_rows.items() if rows}
+    if downloaded_pairs == 0:
+        raise RuntimeError(
+            "No Arkitekt image/mask pairs could be downloaded. "
+            "Check that the discovered IDs exist and that your account can access them."
+        )
+    if downloaded_splits != {"train", "val"}:
+        raise RuntimeError(
+            "No downloadable pair was found for at least one split; "
+            "train and val both need at least one valid pair."
+        )
 
     write_manifest(args.output_dir / "train.csv", manifest_rows["train"])
     write_manifest(args.output_dir / "val.csv", manifest_rows["val"])

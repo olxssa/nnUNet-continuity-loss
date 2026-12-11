@@ -10,30 +10,117 @@ Create CSV manifests with `image,mask` columns. Paths can be absolute or relativ
 
 ```csv
 image,mask
-/data/images/case_001.tif,/data/instances/case_001.tif
-/data/images/case_002.tif,/data/instances/case_002.tif
+data/images/case_001.tif,data/instances/case_001.tif
+data/images/case_002.tif,data/instances/case_002.tif
 ```
 
 Keep complete images, not patches from the same image, in only one of the train/validation splits.
 
 ### Download pairs from Arkitekt
 
-Create a CSV assigning every Arkitekt image/mask ID pair to either `train` or `val`:
+Enter the `AIS-UNet` directory, install the project dependencies, and create
+the local output directory:
+
+```bash
+cd AIS-UNet
+uv sync
+mkdir -p data
+```
+
+Arkitekt/Mikro authentication must already be configured. By default, the
+downloader uses the Arkitekt identifier `olyssa`; use `--identifier` to provide
+a different identifier if needed.
+
+By default, the downloader discovers derived 3D instance-mask pairs in Arkitekt folder ID `2`,
+using the AIS lens for the source image, and automatically creates train/validation assignments:
+
+```bash
+uv run python download_arkitekt_data.py \
+  --output-dir data
+```
+
+Use `--folder-id` to change the source folder, `--val-fraction` to change the validation proportion
+(default `0.2`), and `--seed` to control deterministic split assignment. The generated assignments
+are written to `data/arkitekt_pairs.csv`.
+
+For example:
+
+```bash
+uv run python download_arkitekt_data.py \
+  --folder-id 2 \
+  --val-fraction 0.20 \
+  --seed 42 \
+  --output-dir data
+```
+
+You can also provide an existing CSV assigning every Arkitekt image/mask ID pair to `train` or `val`:
 
 ```csv
 image_id,mask_id,split
 1,670,train
+2,671,val
 ```
 
-Make output directory and run the downloader from the repository root (Arkitekt/Mikro authentication must already be configured):
+Create `data/arkitekt_pairs.csv` with at least one pair assigned to each split,
+then run the downloader while inside `AIS-UNet`:
 
 ```bash
-python AIS-UNet/download_arkitekt_data.py \
+mkdir -p data
+
+uv run python download_arkitekt_data.py \
   --pairs-csv data/arkitekt_pairs.csv \
-  --output-dir /data
+  --identifier olyssa \
+  --output-dir data
 ```
 
-The script saves images as TIFFs in `/data/images/`, instance masks in `/data/instances/`, and writes `/data/train.csv` and `/data/val.csv` with paths relative to `/data`. Assign at least one pair to each split before training. Existing output files are not overwritten unless `--overwrite` is passed.
+The script saves images as TIFFs in `data/images/`, instance masks in `data/instances/`, and writes `data/train.csv` and `data/val.csv` with paths relative to `data`. Assign at least one pair to each split before training. Existing output files are not overwritten unless `--overwrite` is passed.
+
+You may omit `--output-dir` to use `data`, which is now the script default:
+
+```bash
+uv run python download_arkitekt_data.py
+```
+
+Verify the downloaded files and manifests:
+
+```bash
+head -n 10 data/train.csv
+head -n 10 data/val.csv
+wc -l data/train.csv data/val.csv
+find data/images data/instances -maxdepth 1 -type f | sort
+```
+
+### Troubleshooting missing Arkitekt datasets
+
+Automatic discovery uses `pair.source.id` for the source image ID and
+`pair.derived.id` for the instance-mask ID, matching `get_3d_masks.py`. Do not
+replace these with `pair.source_lens.id`: the lens ID can differ from the source
+dataset ID.
+
+If downloading reports an error such as:
+
+```text
+GraphQLException: ArrayDataset matching query does not exist.
+```
+
+the discovered image or mask ID does not exist, is no longer available, or is
+not accessible to the authenticated account. Arkitekt pair discovery may return
+stale derived pairs.
+
+The downloader now forces reauthentication and skips unavailable or invalid
+pairs, continuing with the remaining data. It also requires at least one
+downloaded pair in both `train` and `val`.
+
+After reauthentication, rerun discovery:
+
+```bash
+uv run python download_arkitekt_data.py \
+  --output-dir data \
+  --overwrite
+```
+
+To test a specific pair, provide an existing pair in
+`data/arkitekt_pairs.csv` and rerun with `--pairs-csv`.
 
 ## Preprocessing and training behavior
 
@@ -56,14 +143,14 @@ After each epoch, validation reports aggregate foreground Dice, sensitivity (rec
 
 These instructions target an Apple Silicon MacBook using the PyTorch MPS GPU backend. Run setup and training in macOS with Python 3.14 available. `--device mps` is now the default.
 
-Install this repository and its dependencies in the active environment. If you use any topology loss, the current compound-loss module imports `torch_topological` at module load time and persistent-homology losses are not supported by MPS. For the recommended MPS-compatible clDice training, topology installation is not required. Then run from the repository root:
+Install this repository and its dependencies in the active environment. If you use any topology loss, the current compound-loss module imports `torch_topological` at module load time and persistent-homology losses are not supported by MPS. For the recommended MPS-compatible clDice training, topology installation is not required. Run from inside `AIS-UNet`:
 
 ```bash
 uv sync
 ```
 
 ```bash
-uv run python -m AIS-UNet.train \
+uv run python train.py \
   --spatial-dims 3 \
   --patch-size 64 64 64 \
   --batch-size 2 \
